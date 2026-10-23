@@ -1,5 +1,5 @@
 import { useMemo, type ReactNode } from 'react';
-import { Button, Spinner } from 'react-bootstrap';
+import { Alert, Button, Spinner } from 'react-bootstrap';
 import { Await, CopyButton, Muted, SectionTitle, Tip } from '../components/ui';
 import { algorithmName, digestName, dnskeyFlags, svcSummary, tlsaMatching, tlsaSelector, tlsaUsage } from '../lib/dnssec';
 import { locationLabel, secondsToTime } from '../lib/format';
@@ -53,6 +53,14 @@ function DnsTables({ dns, sections, onRetry }: { dns: DnsSection; sections: Sect
                 <SectionTitle className="mt-4">
                     <abbr title="Domain Name System">DNS</abbr> Records
                 </SectionTitle>
+                {dns.lame && (
+                    <Alert variant="warning" className="mt-2 mb-0">
+                        The {dns.zone?.split('.').slice(1).join('.') || 'parent'} zone delegates this domain to{' '}
+                        {dns.nameservers.map((n) => n.host).join(', ')}, but those servers don't answer as the authority for it (no SOA
+                        record). This is a <em>lame delegation</em>: the zone was most likely removed from or never set up on that DNS host.
+                        Any records below are whatever the servers still return, and resolvers may treat the domain as broken.
+                    </Alert>
+                )}
                 <p className="text-body-secondary small mt-2 mb-0">
                     Answers straight from the zone's name servers ({dns.nameservers.map((n) => n.host).slice(0, 4).join(', ')}
                     {dns.nameservers.length > 4 && `, +${dns.nameservers.length - 4} more`}).

@@ -74,7 +74,17 @@ export function GeneralTab({ sections }: { sections: Sections }) {
                     }
                     help="The DNS host (or name server provider) is the company that hosts the DNS records for the domain name. This is who you would go to make changes to DNS records. The name servers are set at the registrar, and can be a different company from the registrar."
                 >
-                    <Await inline state={dns}>{(d) => (d.delegated ? d.dnsHosts.join(', ') || 'Unknown' : 'Not delegated')}</Await>
+                    <Await inline state={dns}>{(d) => {
+                            if (!d.delegated) return 'Not delegated';
+                            const hosts = d.dnsHosts.join(', ') || 'Unknown';
+                            return d.lame ? (
+                                <>
+                                    {hosts} <Muted>(not answering for the zone)</Muted>
+                                </>
+                            ) : (
+                                hosts
+                            );
+                        }}</Await>
                 </Card>
                 <Card
                     title="Website Host"

@@ -95,6 +95,44 @@ final class Resolver
                 $hosts[] = rtrim(strtolower((string) $rr->nsdname), '.');
             }
         }
+        return $this->authorityCache[$zone] = $this->nameservers($zone, $hosts);
+    }
+
+    /**
+     * Name servers the parent zone delegates $domain to, asked of the parent's
+     * own servers. Unlike a recursive NS lookup this still works when the
+     * delegated servers don't actually serve the zone (a lame delegation).
+     *
+     * @return list<string>
+     */
+    public function delegation(string $domain): array
+    {
+        $parent = DomainName::parent($domain);
+        if ($parent === null || ($parentZone = $this->zoneApex($parent)) === null) {
+            return [];
+        }
+        $servers = $this->authority($parentZone)['ips'];
+        if (!$servers) {
+            return [];
+        }
+        [$answer] = $this->client->query([[$domain, 'NS']], $servers, false);
+        $hosts = [];
+        foreach ([...$answer->answer, ...$answer->authority] as $rr) {
+            if ($rr->type->label() === 'NS' && rtrim(strtolower((string) $rr->name), '.') === $domain) {
+                $hosts[] = rtrim(strtolower((string) $rr->nsdname), '.');
+            }
+        }
+        $hosts = array_values(array_unique($hosts));
+        sort($hosts);
+        return $hosts;
+    }
+
+    /**
+     * @param list<string> $hosts
+     * @return array{zone:string,nameservers:list<array{host:string,ips:list<string>}>,ips:list<string>}
+     */
+    public function nameservers(string $zone, array $hosts): array
+    {
         $hosts = array_values(array_unique($hosts));
         sort($hosts);
 
@@ -102,7 +140,7 @@ final class Resolver
         $nameservers = array_map(fn (string $host) => ['host' => $host, 'ips' => $addresses[$host] ?? []], $hosts);
         $ips = array_values(array_unique(array_merge(...array_values($addresses ?: [[]]))));
 
-        return $this->authorityCache[$zone] = ['zone' => $zone, 'nameservers' => $nameservers, 'ips' => $ips];
+        return ['zone' => $zone, 'nameservers' => $nameservers, 'ips' => $ips];
     }
 
     /**

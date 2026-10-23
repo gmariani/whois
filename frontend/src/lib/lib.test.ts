@@ -13,6 +13,7 @@ const records = (overrides: Partial<DnsSection['records']>): DnsSection['records
 const dns = (r: Partial<DnsSection['records']>): DnsSection => ({
     zone: 'example.com',
     delegated: true,
+    lame: false,
     nameservers: [],
     records: records(r),
     targets: {},

@@ -10,6 +10,7 @@ use Whois\Geo\GeoLocator;
 use Whois\Rdap\RdapBootstrap;
 use Whois\Rdap\RdapClient;
 use Whois\Support\Cache;
+use Whois\Support\DomainName;
 use Whois\Support\HttpClient;
 use Whois\Support\PublicSuffix;
 use Whois\Whois\WhoisClient;
@@ -26,6 +27,8 @@ final class Context
     private ?RdapClient $rdap = null;
     private ?string $registrable = null;
     private ?string $zone = null;
+    /** @var list<string> name servers from the parent's referral, only set for a lame delegation */
+    private array $delegation = [];
     /** @var array{zone:string,nameservers:list<array{host:string,ips:list<string>}>,ips:list<string>}|null */
     private ?array $authority = null;
 
@@ -82,16 +85,36 @@ final class Context
     /** DNS zone holding the domain's records (usually the registrable domain). */
     public function zone(): string
     {
-        return $this->zone ??= $this->dns()->zoneApex($this->domain) ?? $this->registrableDomain();
+        if ($this->zone === null) {
+            $registrable = $this->registrableDomain();
+            $zone = $this->dns()->zoneApex($this->domain) ?? $registrable;
+            // No SOA at or below the registrable domain. The parent may still
+            // delegate it to servers that just don't serve the zone.
+            if (!DomainName::isSubdomainOf($zone, $registrable) && ($this->delegation = $this->dns()->delegation($registrable))) {
+                $zone = $registrable;
+            }
+            $this->zone = $zone;
+        }
+        return $this->zone;
     }
 
     /**
-     * False when the closest zone is above the registrable domain (e.g. "com"),
-     * which means the domain isn't delegated in DNS at all.
+     * False when the closest zone is above the registrable domain (e.g. "com")
+     * and the parent doesn't delegate it either: it isn't in DNS at all.
      */
     public function isDelegated(): bool
     {
-        return \Whois\Support\DomainName::isSubdomainOf($this->zone(), $this->registrableDomain());
+        return DomainName::isSubdomainOf($this->zone(), $this->registrableDomain());
+    }
+
+    /**
+     * Delegated by the parent, but the name servers don't answer for the zone
+     * (no SOA): a lame delegation, e.g. the zone was removed from the host.
+     */
+    public function isLame(): bool
+    {
+        $this->zone();
+        return $this->delegation !== [];
     }
 
     /**
@@ -99,7 +122,9 @@ final class Context
      */
     public function authority(): array
     {
-        return $this->authority ??= $this->dns()->authority($this->zone());
+        return $this->authority ??= $this->isLame()
+            ? $this->dns()->nameservers($this->zone(), $this->delegation)
+            : $this->dns()->authority($this->zone());
     }
 
     /**

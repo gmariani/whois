@@ -58,6 +58,8 @@ export interface NameServer {
 export interface DnsSection {
     zone: string | null;
     delegated: boolean;
+    /** Delegated by the parent zone, but its name servers don't serve the zone (no SOA). */
+    lame: boolean;
     nameservers: NameServer[];
     records: {
         soa: RecordOf<'SOA'>[];

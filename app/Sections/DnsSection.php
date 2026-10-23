@@ -29,6 +29,7 @@ final class DnsSection implements Section
             return [
                 'zone' => null,
                 'delegated' => false,
+                'lame' => false,
                 'nameservers' => [],
                 'records' => array_fill_keys(self::RECORD_KEYS, []),
                 'targets' => [],
@@ -101,11 +102,13 @@ final class DnsSection implements Section
         return [
             'zone' => $zone,
             'delegated' => true,
+            'lame' => $context->isLame(),
             'nameservers' => $authority['nameservers'],
             'records' => $records,
             'targets' => $targets,
             'dsServer' => $dsServer,
-            'dnsHosts' => ProviderCatalog::dnsHosts(array_column($records['ns'], 'target')),
+            // A lame zone has no NS records of its own; the parent's delegation still names the host.
+            'dnsHosts' => ProviderCatalog::dnsHosts(array_column($records['ns'], 'target') ?: array_column($authority['nameservers'], 'host')),
             'stats' => ['queries' => $dns->client->queries, 'elapsedMs' => (int) round((microtime(true) - $started) * 1000)],
         ];
     }

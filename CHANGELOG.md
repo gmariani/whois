@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [20261022]
+### Fixed
+- Domains whose name servers don't serve the zone (no SOA, a "lame delegation") were reported as "not delegated". The parent zone's delegation is now checked, the records the servers still return are shown, and the DNS tab explains the problem.
+
 ## [20261012]
 ### Changed
 - Split the single `index.php` into PHP classes (`app/`), a JSON API (`api.php`) and a React front-end (`frontend/`). `npm run package` builds `dist/`, the exact set of files to upload. Each section of the results page now loads independently and in parallel.
