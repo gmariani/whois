@@ -68,7 +68,7 @@ final class TlsScannerTest extends TestCase
         $hrr = self::serverHello(0x0303, 0x1302, [0x002B => "\x03\x04", 0x0033 => "\x11\xEC"], hex2bin(self::HRR_RANDOM));
         $result = TlsScanner::parseResponse(self::record(22, $hrr), false);
 
-        self::assertSame(['status' => 'accepted', 'version' => 0x0304, 'cipher' => 0x1302, 'group' => 0x11EC, 'dhBits' => null], $result);
+        self::assertSame(['accepted', 0x0304, 0x1302, 0x11EC], [$result['status'], $result['version'], $result['cipher'], $result['group']]);
     }
 
     public function testReadsCurveFromTls12KeyExchangeAcrossRecords(): void
@@ -101,7 +101,27 @@ final class TlsScannerTest extends TestCase
     {
         $result = TlsScanner::parseResponse(self::record(22, self::serverHello(0x0301, 0x002F)), false);
 
-        self::assertSame(['status' => 'accepted', 'version' => 0x0301, 'cipher' => 0x002F, 'group' => null, 'dhBits' => null], $result);
+        self::assertSame(['accepted', 0x0301, 0x002F, null], [$result['status'], $result['version'], $result['cipher'], $result['group']]);
+    }
+
+    public function testReadsTls12ServerHelloFeatures(): void
+    {
+        $hello = self::serverHello(0x0303, 0x002F, [0xFF01 => "\x00", 0x0017 => '', 0x0010 => "\x00\x03\x02h2", 0x0005 => '']);
+        $result = TlsScanner::parseResponse(self::record(22, $hello), false);
+
+        self::assertSame([0xFF01, 0x0017, 0x0010, 0x0005], $result['extensions']);
+        self::assertSame('h2', $result['alpn']);
+        self::assertSame(0, $result['compression']);
+    }
+
+    public function testClientHelloOptions(): void
+    {
+        $plain = TlsScanner::clientHello('example.com', TlsScanner::TLS12, [0x002F], [0x0017]);
+        $special = TlsScanner::clientHello('example.com', TlsScanner::TLS12, [0x002F], [0x0017], ['compression' => true, 'fallback' => true]);
+
+        self::assertStringContainsString("\x00\x04\x00\x2F\x56\x00\x02\x01\x00", $special, 'TLS_FALLBACK_SCSV, then DEFLATE + null compression');
+        self::assertStringContainsString("\x00\x02\x00\x2F\x01\x00", $plain);
+        self::assertStringContainsString("\x00\x10\x00\x0E\x00\x0C\x02h2\x08http/1.1", $plain, 'ALPN');
     }
 
     public function testRefusals(): void

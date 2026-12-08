@@ -19,7 +19,7 @@ import {
     type Rating,
     type Severity,
 } from '../lib/tlsAudit';
-import type { CertificateDetails, DnsSection, PublicKeyInfo, HttpSection, RecordOf, TlsSection } from '../types';
+import type { CertificateDetails, ChainInfo, DnsSection, PublicKeyInfo, TlsScan, HttpSection, RecordOf, TlsSection } from '../types';
 import type { Sections } from '../useSections';
 
 type Row = [ReactNode, ReactNode];
@@ -388,7 +388,10 @@ function Encryption({ tls }: { tls: TlsSection }) {
                     <Dl
                         rows={[
                             [
-                                'TLS 1.3',
+                                <>
+                                    TLS 1.3
+                                    <PreferenceNote preference={scan.groupsServerPreference} />
+                                </>,
                                 scan.groups?.length ? (
                                     scan.groups.map((g) => (
                                         <div key={g}>
@@ -421,45 +424,9 @@ function Encryption({ tls }: { tls: TlsSection }) {
                 </Group>
             )}
 
-            {scan && !scan.error && (
-                <Group title="Weak Cipher Suites">
-                    <Dl
-                        rows={[
-                            [
-                                'Accepted',
-                                scan.weakCiphers?.length ? (
-                                    <>
-                                        {scan.weakCiphers.map((c) => (
-                                            <div key={c}>
-                                                <SeverityBadge severity={cipherRating(c).severity} />
-                                                <code>{c}</code>
-                                            </div>
-                                        ))}
-                                        {/* Each reason once, not under every suite */}
-                                        {[...new Set(scan.weakCiphers.map((c) => cipherRating(c).note))].map((note) => (
-                                            <div key={note}>
-                                                <Muted>{note}</Muted>
-                                            </div>
-                                        ))}
-                                    </>
-                                ) : (
-                                    <Badge bg="success">None</Badge>
-                                ),
-                            ],
-                            [
-                                'CBC Mode',
-                                scan.cbcCipher ? (
-                                    <Rated rating={cipherRating(scan.cbcCipher)}>
-                                        Accepted, e.g. <code>{scan.cbcCipher}</code>
-                                    </Rated>
-                                ) : (
-                                    <Muted>Not accepted</Muted>
-                                ),
-                            ],
-                        ]}
-                    />
-                </Group>
-            )}
+            {scan && !scan.error && <CipherSuites scan={scan} />}
+
+            {scan && !scan.error && <ProtocolDetails scan={scan} />}
 
             <Group title="Certificate Algorithms">
                 <Dl
@@ -492,6 +459,113 @@ function Encryption({ tls }: { tls: TlsSection }) {
     );
 }
 
+/** Whose order decides: SSL Labs' "server has no preference". */
+function PreferenceNote({ preference }: { preference: boolean | null | undefined }) {
+    if (preference === undefined) return null;
+    return (
+        <div className="small fw-normal">
+            <Muted>{preference === true ? "server's order" : preference === false ? "client's order" : 'order: mixed'}</Muted>
+        </div>
+    );
+}
+
+/** How a suite agrees on its key: "ECDH X25519", "DH 2048", "RSA". */
+function keyExchangeLabel(c: { name: string; group: string | null; dhBits: number | null }): string {
+    if (c.dhBits) return `DH ${c.dhBits}`;
+    if (c.group) return `ECDH ${c.group}`;
+    return /^TLS_RSA_/.test(c.name) ? 'RSA' : '';
+}
+
+function CipherSuites({ scan }: { scan: TlsScan }) {
+    const listed = new Set((scan.suites ?? []).flatMap((p) => p.ciphers.map((c) => c.name)));
+    // Weak suites only an older protocol (TLS 1.0/1.1) still accepts.
+    const olderOnly = (scan.weakCiphers ?? []).filter((c) => !listed.has(c));
+    const all = [...listed, ...olderOnly];
+    const notes = [...new Set(all.map((c) => cipherRating(c)).filter((r) => r.severity !== 'good').map((r) => r.note))];
+
+    const rows: Row[] = (scan.suites ?? [])
+        .filter((p) => p.ciphers.length > 0)
+        .map((p): Row => [
+            <>
+                {p.protocol}
+                <PreferenceNote preference={p.serverPreference} />
+            </>,
+            p.ciphers.map((c) => {
+                const rating = cipherRating(c.name);
+                return (
+                    <div key={c.name}>
+                        {rating.severity !== 'good' && <SeverityBadge severity={rating.severity} />}
+                        <code>{c.name}</code> <Muted>{keyExchangeLabel(c)}</Muted>
+                    </div>
+                );
+            }),
+        ]);
+    if (olderOnly.length) {
+        rows.push([
+            'TLS 1.0/1.1 only',
+            olderOnly.map((c) => (
+                <div key={c}>
+                    <SeverityBadge severity={cipherRating(c).severity} />
+                    <code>{c}</code>
+                </div>
+            )),
+        ]);
+    }
+    if (rows.length === 0) rows.push(['', <Muted>No cipher suites found</Muted>]);
+    if (notes.length) rows.push(['', notes.map((n) => <div key={n}><Muted>{n}</Muted></div>)]);
+    if (scan.incomplete?.some((l) => l.startsWith('suites') || l === 'weak')) {
+        rows.push(['', <Muted>The server answered slowly, so this list may be incomplete.</Muted>]);
+    }
+
+    return (
+        <Group title="Cipher Suites">
+            <Dl rows={rows} />
+        </Group>
+    );
+}
+
+function ProtocolDetails({ scan }: { scan: TlsScan }) {
+    const f = scan.features;
+    const yesNo = (value: boolean, good: boolean, note?: string) =>
+        value === good ? (
+            <span>{value ? 'Yes' : 'No'}</span>
+        ) : (
+            <Rated rating={{ severity: 'weak', note: note ?? '' }}>{value ? 'Yes' : 'No'}</Rated>
+        );
+    const rows: Row[] = [
+        [
+            'TLS Compression',
+            scan.compression === true ? (
+                <Rated rating={{ severity: 'broken', note: 'Vulnerable to CRIME' }}>Enabled</Rated>
+            ) : scan.compression === false ? (
+                'No'
+            ) : (
+                <Muted>Unknown</Muted>
+            ),
+        ],
+    ];
+    if (scan.fallbackScsv !== null && scan.fallbackScsv !== undefined) {
+        rows.push(['Downgrade Prevention', scan.fallbackScsv ? 'Yes, TLS_FALLBACK_SCSV supported' : yesNo(false, true, 'Clients can be pushed down to TLS 1.0/1.1')]);
+    }
+    if (f) {
+        rows.push(
+            ['Secure Renegotiation', yesNo(f.secureRenegotiation, true, 'RFC 5746 not supported')],
+            ['Extended Master Secret', yesNo(f.extendedMasterSecret, true, 'RFC 7627 not supported; TLS 1.2 sessions are open to triple-handshake attacks')],
+            ['ALPN', f.alpn ? `Yes, ${f.alpn} preferred` : 'No'],
+            ['OCSP Stapling', f.ocspStapling ? 'Yes' : 'No'],
+            ['Session Tickets', f.sessionTickets ? 'Yes' : 'No'],
+        );
+        rows.push(['', <Muted>Read from the TLS 1.2 handshake; TLS 1.3 encrypts these answers.</Muted>]);
+    } else {
+        rows.push(['', <Muted>Renegotiation, ALPN, OCSP stapling and session tickets can't be read: the server only speaks TLS 1.3, which encrypts them.</Muted>]);
+    }
+    return (
+        <Group title="Protocol Details">
+            <Dl rows={rows} />
+        </Group>
+    );
+}
+
 function CertAlgorithms({ keyType, signature, rating }: { keyType?: string; signature?: string | null; rating: Rating }) {
     return (
         <Rated rating={rating}>
@@ -512,6 +586,8 @@ interface ChainNode {
     name: string;
     role: 'Website' | 'Intermediate' | 'Root';
     fromTrustStore: boolean;
+    /** Cross-signed copy of a root whose key browsers trust */
+    trustedKey?: boolean;
     keyType: string | undefined;
     validTo: string | null | undefined;
     rating: Rating;
@@ -549,6 +625,7 @@ function Certificate({ tls }: { tls: TlsSection }) {
                 name: ca.subject ?? 'Unnamed CA',
                 role: ca.selfSigned || ca.source === 'trust store' ? 'Root' : 'Intermediate',
                 fromTrustStore: ca.source === 'trust store',
+                trustedKey: ca.trustedKey,
                 keyType: keyLabel(ca.publicKey),
                 validTo: ca.validTo,
                 rating: chainCertRating(ca),
@@ -582,7 +659,7 @@ function Certificate({ tls }: { tls: TlsSection }) {
             </Group>
             {nodes.length > 1 && (
                 <Group title="Certificate Chain">
-                    <ChainDiagram nodes={nodes} selected={index} onSelect={setSelected} />
+                    <ChainDiagram nodes={nodes} selected={index} onSelect={setSelected} info={tls.chainInfo} />
                 </Group>
             )}
             {current.details ? (
@@ -603,7 +680,7 @@ function keyLabel(key: PublicKeyInfo | undefined): string | undefined {
 }
 
 /** Root at the top, each certificate indented under the one that issued it. Click to view. */
-function ChainDiagram({ nodes, selected, onSelect }: { nodes: ChainNode[]; selected: number; onSelect: (i: number) => void }) {
+function ChainDiagram({ nodes, selected, onSelect, info }: { nodes: ChainNode[]; selected: number; onSelect: (i: number) => void; info?: ChainInfo }) {
     const icon = { Root: 'bi-shield-lock', Intermediate: 'bi-patch-check', Website: 'bi-globe2' };
     return (
         <div className="col-sm-9">
@@ -620,6 +697,7 @@ function ChainDiagram({ nodes, selected, onSelect }: { nodes: ChainNode[]; selec
                                     <Muted>
                                         {node.role === 'Website' ? 'Website certificate' : node.role}
                                         {node.fromTrustStore ? ' (from trust store)' : ''}
+                                        {node.trustedKey ? ' (cross-signed; browsers trust this key as a root)' : ''}
                                     </Muted>
                                     {node.rating.severity !== 'good' && <SeverityBadge severity={node.rating.severity} />}
                                 </span>
@@ -632,9 +710,32 @@ function ChainDiagram({ nodes, selected, onSelect }: { nodes: ChainNode[]; selec
                     );
                 })}
             </ol>
+            {info && (
+                <div className="mb-2">
+                    <div>
+                        {info.provided} certificate{info.provided === 1 ? '' : 's'} sent by the server ({info.bytes.toLocaleString()} bytes)
+                        {info.issues.length === 0 && <Badge bg="success" className="ms-2">No chain issues</Badge>}
+                    </div>
+                    {info.issues.map((issue) => (
+                        <div key={issue.text}>
+                            <SeverityBadge severity={issue.severity} />
+                            {issue.text}
+                        </div>
+                    ))}
+                </div>
+            )}
             <p className="small text-body-secondary mb-0">Select a certificate to see its details below.</p>
         </div>
     );
+}
+
+function urlList(urls: string[] | undefined): ReactNode {
+    if (!urls?.length) return <Muted>None</Muted>;
+    return urls.map((u) => (
+        <div key={u} className="text-break">
+            <code>{u}</code>
+        </div>
+    ));
 }
 
 /** One certificate, laid out like Firefox's certificate viewer. */
@@ -736,6 +837,35 @@ function CertificateView({ cert, fromTrustStore }: { cert: CertificateDetails; f
                         ['SHA-256', <code className="text-break">{colonHex(cert.fingerprints?.sha256 ?? '')}</code>],
                         ['SHA-1', <code className="text-break">{colonHex(cert.fingerprints?.sha1 ?? '')}</code>],
                         ['MD5', <code className="text-break">{colonHex(cert.fingerprints?.md5 ?? '')}</code>],
+                        ...(cert.spkiSha256
+                            ? [
+                                  [
+                                      <Tip label="base64 SHA-256 of the public key. Stays the same when a certificate is renewed with the same key; used for key pinning (e.g. curl --pinnedpubkey) and matches the 'Pin SHA256' in SSL Labs reports.">
+                                          <span>Public Key Pin</span>
+                                      </Tip>,
+                                      <code className="text-break">{cert.spkiSha256}</code>,
+                                  ] as Row,
+                              ]
+                            : []),
+                    ]}
+                />
+            </Group>
+            <Group title="Validation & Revocation">
+                <Dl
+                    rows={[
+                        ...(cert.validation ? [['Validation', cert.validation] as Row] : []),
+                        ...(cert.sctCount !== undefined && !isCa
+                            ? [
+                                  [
+                                      'Certificate Transparency',
+                                      cert.sctCount > 0 ? `Yes, ${cert.sctCount} log receipt${cert.sctCount > 1 ? 's' : ''} embedded` : <Muted>No embedded receipts</Muted>,
+                                  ] as Row,
+                              ]
+                            : []),
+                        ...(cert.mustStaple !== undefined && !isCa ? [['OCSP Must-Staple', cert.mustStaple ? 'Yes' : 'No'] as Row] : []),
+                        ['CRL', urlList(cert.crlUrls)],
+                        ['OCSP', urlList(cert.ocspUrls)],
+                        ['Issuer Certificate', urlList(cert.issuerUrls)],
                     ]}
                 />
             </Group>

@@ -130,6 +130,45 @@ describe('auditTls', () => {
     });
 });
 
+describe('auditTls: protocol features and chain', () => {
+    it('flags compression, missing renegotiation and downgrade protection', () => {
+        const tls = site({
+            scan: {
+                ...modernScan,
+                compression: true,
+                fallbackScsv: false,
+                features: { secureRenegotiation: false, extendedMasterSecret: true, ocspStapling: false, sessionTickets: false, alpn: 'h2' },
+            },
+        });
+        expect(titles(tls)).toEqual(expect.arrayContaining(['broken: TLS compression enabled', 'weak: No secure renegotiation', 'weak: No downgrade protection']));
+    });
+
+    it('reports the weakest DH prime across all accepted suites', () => {
+        const tls = site({
+            scan: {
+                ...modernScan,
+                suites: [{ protocol: 'TLS 1.2', serverPreference: null, ciphers: [{ name: 'TLS_DHE_RSA_WITH_AES_128_GCM_SHA256', group: null, dhBits: 1024 }] }],
+            },
+        });
+        expect(titles(tls)).toContain('broken: 1024-bit Diffie-Hellman');
+    });
+
+    it('lists chain issues and trusts cross-signed roots', () => {
+        const crossSigned = ca('GTS Root R4', ec('P-384'), { issuer: 'GlobalSign Root CA', trustedKey: true });
+        const tls = site({
+            chain: [crossSigned],
+            chainInfo: { provided: 2, bytes: 2000, issues: [{ severity: 'weak', text: 'chain may be incomplete' }] },
+        });
+        expect(titles(tls)).toContain('weak: Chain problem');
+        expect(titles(tls)).not.toContain('notice: Root not checked');
+    });
+
+    it('notes a certificate without embedded CT', () => {
+        expect(titles(site({ sctCount: 0 }))).toContain('notice: No embedded Certificate Transparency');
+        expect(titles(site({ sctCount: 2 }))).not.toContain('notice: No embedded Certificate Transparency');
+    });
+});
+
 describe('ratings', () => {
     it.each([
         ['TLS_AES_256_GCM_SHA384', 'good'],

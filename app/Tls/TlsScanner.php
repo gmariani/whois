@@ -41,6 +41,8 @@ final class TlsScanner
         0x1301 => 'TLS_AES_128_GCM_SHA256',
         0x1302 => 'TLS_AES_256_GCM_SHA384',
         0x1303 => 'TLS_CHACHA20_POLY1305_SHA256',
+        0x1304 => 'TLS_AES_128_CCM_SHA256',
+        0x1305 => 'TLS_AES_128_CCM_8_SHA256',
         // TLS 1.2, forward secret, authenticated encryption
         0xC02B => 'TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256',
         0xC02F => 'TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256',
@@ -129,7 +131,9 @@ final class TlsScanner
         0x0203, 0x0201, // SHA-1, so servers with old certificates still answer
     ];
 
-    private const MAX_ROUNDS = 12;
+    private const MAX_ROUNDS = 24;
+
+    private const TLS13_SUITES = [0x1301, 0x1302, 0x1303, 0x1304, 0x1305];
 
     /** When the whole scan has to stop, however many probes are left. */
     private float $budgetEnds = INF;
@@ -154,20 +158,21 @@ final class TlsScanner
     {
         $this->budgetEnds = microtime(true) + $this->budget;
 
-        $tls13 = [0x1301, 0x1302, 0x1303];
-        $modern = array_keys(array_filter(self::SUITES, fn ($n, $id) => $id > 0x1303 && !self::isWeak($n) && !str_contains($n, '_CBC_'), ARRAY_FILTER_USE_BOTH));
+        $tls13 = self::TLS13_SUITES;
+        $allGroups = array_keys(self::GROUPS);
+        $modern = array_keys(array_filter(self::SUITES, fn ($n, $id) => !in_array($id, $tls13, true) && !self::isWeak($n) && !str_contains($n, '_CBC_'), ARRAY_FILTER_USE_BOTH));
         $cbc = array_keys(array_filter(self::SUITES, fn ($n) => str_contains($n, '_CBC_') && !self::isWeak($n)));
         $weak = array_keys(array_filter(self::SUITES, fn ($n) => self::isWeak($n)));
-        $legacy = array_merge($modern, $cbc, $weak);
+        $strong = array_merge($modern, $cbc);
+        $legacy = array_merge($strong, $weak);
+        $hello12 = fn (array $ciphers, array $options = []) => self::clientHello($this->host, self::TLS12, $ciphers, self::GROUPS_TLS12, $options);
 
-        // Independent probes run in parallel; the two enumerations then go on
-        // in rounds, each time leaving out what the server picked last.
+        // Round 1: independent probes, in parallel.
         $first = [
-            'tls13' => self::clientHello($this->host, self::TLS13, $tls13, array_keys(self::GROUPS)),
-            // Best first, like a browser, but with everything so support itself is never missed.
-            'tls12' => self::clientHello($this->host, self::TLS12, $legacy, self::GROUPS_TLS12),
-            'weak' => self::clientHello($this->host, self::TLS12, $weak, self::GROUPS_TLS12),
-            'cbc' => self::clientHello($this->host, self::TLS12, $cbc, self::GROUPS_TLS12),
+            'tls13' => self::clientHello($this->host, self::TLS13, $tls13, $allGroups),
+            'tls12' => $hello12($strong),
+            'weak' => $hello12($weak),
+            'compression' => $hello12($legacy, ['compression' => true]),
             'tls11' => self::clientHello($this->host, self::TLS11, $legacy, self::GROUPS_TLS12),
             'tls10' => self::clientHello($this->host, self::TLS10, $legacy, self::GROUPS_TLS12),
             'ssl3' => self::clientHello($this->host, self::SSL3, $legacy, []),
@@ -186,31 +191,49 @@ final class TlsScanner
 
         $accepted = fn (array $r, int $version) => $r['status'] === 'accepted' && $r['version'] === $version;
 
-        // Each enumeration: offer what's left, record what the server picks, repeat.
-        $found = ['groups' => [], 'weak' => []];
-        $left = ['groups' => array_keys(self::GROUPS), 'weak' => $weak];
+        // Enumerations, in parallel rounds: offer what's left, record what the
+        // server picks, leave that out next time, until it refuses.
+        $lists = [
+            'groups' => [
+                'left' => $allGroups,
+                'pick' => fn (array $r) => $accepted($r, self::TLS13) ? $r['group'] : null,
+                'hello' => fn (array $left) => self::clientHello($this->host, self::TLS13, $tls13, $left),
+            ],
+            'suites13' => [
+                'left' => $tls13,
+                'pick' => fn (array $r) => $accepted($r, self::TLS13) ? $r['cipher'] : null,
+                'hello' => fn (array $left) => self::clientHello($this->host, self::TLS13, $left, $allGroups),
+            ],
+            'suites12' => [
+                'left' => $strong,
+                'pick' => fn (array $r) => $accepted($r, self::TLS12) ? $r['cipher'] : null,
+                'hello' => fn (array $left) => $hello12($left),
+            ],
+            'weak' => [
+                'left' => $weak,
+                'pick' => fn (array $r) => $r['status'] === 'accepted' ? $r['cipher'] : null,
+                'hello' => fn (array $left) => $hello12($left),
+            ],
+        ];
+        $found = array_fill_keys(array_keys($lists), []);
         $incomplete = [];
-        $next = ['groups' => $results['tls13'], 'weak' => $results['weak']];
+        $next = ['groups' => $results['tls13'], 'suites13' => $results['tls13'], 'suites12' => $results['tls12'], 'weak' => $results['weak']];
 
         for ($round = 0; $next; $round++) {
             $hellos = [];
-            foreach ($next as $list => $r) {
+            foreach ($next as $name => $r) {
                 if ($r['status'] === 'error') {
-                    $incomplete[$list] = true;
+                    $incomplete[$name] = true;
                     continue;
                 }
-                $picked = $list === 'groups'
-                    ? ($accepted($r, self::TLS13) ? $r['group'] : null)
-                    : ($r['status'] === 'accepted' ? $r['cipher'] : null);
-                if ($picked === null || !in_array($picked, $left[$list], true)) {
+                $picked = $lists[$name]['pick']($r);
+                if ($picked === null || !in_array($picked, $lists[$name]['left'], true)) {
                     continue; // refused everything left (or answered off-list): done
                 }
-                $found[$list][] = $list === 'groups' ? self::GROUPS[$picked] : self::SUITES[$picked];
-                $left[$list] = array_values(array_diff($left[$list], [$picked]));
-                if ($left[$list]) {
-                    $hellos[$list] = $list === 'groups'
-                        ? self::clientHello($this->host, self::TLS13, $tls13, $left[$list])
-                        : self::clientHello($this->host, self::TLS12, $left[$list], self::GROUPS_TLS12);
+                $found[$name][] = ['id' => $picked] + $r;
+                $lists[$name]['left'] = array_values(array_diff($lists[$name]['left'], [$picked]));
+                if ($lists[$name]['left']) {
+                    $hellos[$name] = $lists[$name]['hello']($lists[$name]['left']);
                 }
             }
             if ($hellos && ($round + 1 >= self::MAX_ROUNDS || microtime(true) >= $this->budgetEnds)) {
@@ -221,31 +244,88 @@ final class TlsScanner
         }
 
         $supported = fn (string $key, int $version) => $results[$key]['status'] === 'error' ? null : $accepted($results[$key], $version);
+        $tls12 = $accepted($results['tls12'], self::TLS12) ? $results['tls12'] : ($accepted($results['weak'], self::TLS12) ? $results['weak'] : null);
+        $oldest = $supported('tls11', self::TLS11) ? self::TLS11 : ($supported('tls10', self::TLS10) ? self::TLS10 : null);
 
-        $tls12 = $results['tls12'];
+        // Last round. Preference: offer what was found in reverse; a server that
+        // still picks its first choice orders suites itself. Downgrade
+        // protection: an old-version hello flagged as a fallback must be refused.
+        $extra = [];
+        foreach (['groups', 'suites13', 'suites12'] as $name) {
+            if (count($found[$name]) >= 2 && !isset($incomplete[$name])) {
+                $extra[$name] = $lists[$name]['hello'](array_reverse(array_column($found[$name], 'id')));
+            }
+        }
+        if ($oldest !== null && $tls12 !== null) {
+            $extra['fallback'] = self::clientHello($this->host, $oldest, $legacy, self::GROUPS_TLS12, ['fallback' => true]);
+        }
+        $more = $extra && microtime(true) < $this->budgetEnds ? $this->run($extra) : [];
+        $preference = function (string $name) use ($found, $more, $lists): ?bool {
+            if (($more[$name]['status'] ?? null) !== 'accepted') {
+                return null;
+            }
+            $ids = array_column($found[$name], 'id');
+            $picked = $lists[$name]['pick']($more[$name]);
+            return $picked === $ids[0] ? true : ($picked === end($ids) ? false : null);
+        };
+
+        $groupName = fn (?int $id) => $id === null ? null : (self::GROUPS[$id] ?? sprintf('0x%04X', $id));
         $describe = fn (array $r) => [
             'protocol' => self::VERSIONS[$r['version']] ?? sprintf('0x%04X', $r['version']),
             'cipher' => self::SUITES[$r['cipher']] ?? sprintf('0x%04X', $r['cipher']),
-            'group' => $r['group'] !== null ? (self::GROUPS[$r['group']] ?? sprintf('0x%04X', $r['group'])) : null,
+            'group' => $groupName($r['group']),
             'dhBits' => $r['dhBits'] ?? null,
         ];
+        $suite = fn (array $r) => ['name' => self::SUITES[$r['id']], 'group' => $groupName($r['group']), 'dhBits' => $r['dhBits'] ?? null];
+        $names = fn (array $list) => array_map(fn ($r) => self::SUITES[$r['id']], $list);
+        $weak12 = array_values(array_filter($found['weak'], fn ($r) => $r['version'] === self::TLS12));
+
+        $compression = $results['compression'];
+        $fallback = $more['fallback'] ?? null;
+        $extensions = $tls12['extensions'] ?? [];
 
         return [
             'protocols' => [
                 ['name' => 'TLS 1.3', 'supported' => $supported('tls13', self::TLS13)],
-                ['name' => 'TLS 1.2', 'supported' => $supported('tls12', self::TLS12)],
+                ['name' => 'TLS 1.2', 'supported' => $tls12 !== null ? true : $supported('tls12', self::TLS12)],
                 ['name' => 'TLS 1.1', 'supported' => $supported('tls11', self::TLS11)],
                 ['name' => 'TLS 1.0', 'supported' => $supported('tls10', self::TLS10)],
                 ['name' => 'SSL 3.0', 'supported' => $supported('ssl3', self::SSL3)],
             ],
             'tls13' => $accepted($results['tls13'], self::TLS13) ? $describe($results['tls13']) : null,
-            'tls12' => $accepted($tls12, self::TLS12) ? $describe($tls12) : null,
+            'tls12' => $tls12 !== null ? $describe($tls12) : null,
+            // Every suite the server accepts, in the order it picked them.
+            'suites' => [
+                ['protocol' => 'TLS 1.3', 'serverPreference' => $preference('suites13'), 'ciphers' => array_map($suite, $found['suites13'])],
+                ['protocol' => 'TLS 1.2', 'serverPreference' => $preference('suites12'), 'ciphers' => array_map($suite, array_merge($found['suites12'], $weak12))],
+            ],
             // TLS 1.3 groups in the order the server chose them when offered Chrome's list.
-            'groups' => $found['groups'],
-            'weakCiphers' => $found['weak'],
+            'groups' => array_map(fn ($r) => self::GROUPS[$r['id']], $found['groups']),
+            'groupsServerPreference' => $preference('groups'),
+            'weakCiphers' => $names($found['weak']),
+            'cbcCipher' => array_values(array_filter($names($found['suites12']), fn ($n) => str_contains($n, '_CBC_')))[0] ?? null,
+            // What the TLS 1.2 ServerHello reveals (TLS 1.3 encrypts these answers).
+            'features' => $tls12 === null ? null : [
+                'secureRenegotiation' => in_array(0xFF01, $extensions, true),
+                'extendedMasterSecret' => in_array(0x0017, $extensions, true),
+                'ocspStapling' => in_array(0x0005, $extensions, true),
+                'sessionTickets' => in_array(0x0023, $extensions, true),
+                'alpn' => $tls12['alpn'] ?? null,
+            ],
+            // Accepting TLS compression allows CRIME.
+            'compression' => match ($compression['status']) {
+                'accepted' => ($compression['compression'] ?? 0) !== 0,
+                'rejected' => false,
+                default => null,
+            },
+            // null: not applicable (no TLS 1.0/1.1) or no answer.
+            'fallbackScsv' => $fallback === null ? null : match (true) {
+                $fallback['status'] === 'rejected' && ($fallback['alert'] ?? null) === 86 => true,
+                $fallback['status'] === 'accepted' => false,
+                default => null,
+            },
             // Lists that may be missing entries because a probe timed out.
             'incomplete' => array_keys($incomplete),
-            'cbcCipher' => $results['cbc']['status'] === 'accepted' ? (self::SUITES[$results['cbc']['cipher']] ?? null) : null,
         ];
     }
 
@@ -257,8 +337,9 @@ final class TlsScanner
     /**
      * @param list<int> $ciphers
      * @param list<int> $groups
+     * @param array{compression?:bool,fallback?:bool} $options compression: offer DEFLATE; fallback: TLS_FALLBACK_SCSV
      */
-    public static function clientHello(string $host, int $version, array $ciphers, array $groups): string
+    public static function clientHello(string $host, int $version, array $ciphers, array $groups, array $options = []): string
     {
         $tls13 = $version >= self::TLS13;
         $ext = '';
@@ -276,6 +357,11 @@ final class TlsScanner
             }
             $ext .= self::extension(0x0017, ''); // extended master secret
             $ext .= self::extension(0xFF01, "\x00"); // secure renegotiation
+            // Like a browser, ask for an OCSP staple, session tickets and HTTP/2:
+            // a TLS 1.2 server says in its ServerHello which it supports.
+            $ext .= self::extension(0x0005, "\x01\x00\x00\x00\x00");
+            $ext .= self::extension(0x0023, '');
+            $ext .= self::extension(0x0010, "\x00\x0C\x02h2\x08http/1.1");
             if ($tls13) {
                 $ext .= self::extension(0x002B, "\x02\x03\x04"); // supported_versions: TLS 1.3 only
                 $ext .= self::extension(0x002D, "\x01\x01"); // psk_dhe_ke
@@ -284,11 +370,14 @@ final class TlsScanner
         } else {
             $ciphers[] = 0x00FF; // SSL 3.0 has no extensions: signal secure renegotiation as a suite
         }
+        if ($options['fallback'] ?? false) {
+            $ciphers[] = 0x5600; // TLS_FALLBACK_SCSV: "I'm retrying with a lower version"
+        }
 
         $body = pack('n', $tls13 ? self::TLS12 : $version) . random_bytes(32)
             . ($tls13 ? "\x20" . random_bytes(32) : "\x00")
             . pack('n', 2 * count($ciphers)) . pack('n*', ...$ciphers)
-            . "\x01\x00";
+            . (($options['compression'] ?? false) ? "\x02\x01\x00" : "\x01\x00"); // DEFLATE + none, or none
         if ($ext !== '') {
             // Some servers hang on ClientHellos of 256-511 bytes (RFC 7685): pad to 512.
             $length = 4 + strlen($body) + 2 + strlen($ext);
@@ -373,24 +462,27 @@ final class TlsScanner
     }
 
     /**
-     * @return array{status:'accepted',version:int,cipher:int,group:int|null,dhBits:null}|null
+     * @return array{status:'accepted',version:int,cipher:int,group:int|null,dhBits:null,compression:int,extensions:list<int>,alpn:string|null}|null
      */
     private static function serverHello(string $m): ?array
     {
         if (strlen($m) < 38) {
             return null;
         }
-        // A HelloRetryRequest (a ServerHello with a fixed random, RFC 8446 4.1.3) is parsed the same way: its
-        // key_share holds just the group the server wants, which is all we need.
+        // A HelloRetryRequest (a ServerHello with a fixed random, RFC 8446 4.1.3) is parsed
+        // the same way: its key_share holds just the group the server wants, which is all we need.
         $version = unpack('n', $m)[1];
         $p = 35 + ord($m[34]);
         if (strlen($m) < $p + 3) {
             return null;
         }
         $cipher = unpack('n', $m, $p)[1];
-        $p += 3; // cipher suite + compression method
+        $compression = ord($m[$p + 2]);
+        $p += 3;
 
         $group = null;
+        $alpn = null;
+        $extensions = [];
         if (strlen($m) >= $p + 2) {
             $end = min(strlen($m), $p + 2 + unpack('n', $m, $p)[1]);
             $p += 2;
@@ -398,15 +490,22 @@ final class TlsScanner
                 ['type' => $type, 'length' => $length] = unpack('ntype/nlength', $m, $p);
                 $data = substr($m, $p + 4, $length);
                 $p += 4 + $length;
+                $extensions[] = $type;
                 if ($type === 0x002B && strlen($data) >= 2) {
                     $version = unpack('n', $data)[1];
                 } elseif ($type === 0x0033 && strlen($data) >= 2) {
                     // HelloRetryRequest: just the group. ServerHello: group + key.
                     $group = unpack('n', $data)[1];
+                } elseif ($type === 0x0010 && strlen($data) >= 3) {
+                    $alpn = substr($data, 3, ord($data[2])); // list length, then one protocol
                 }
             }
         }
-        return ['status' => 'accepted', 'version' => $version, 'cipher' => $cipher, 'group' => $group, 'dhBits' => null];
+
+        return [
+            'status' => 'accepted', 'version' => $version, 'cipher' => $cipher, 'group' => $group, 'dhBits' => null,
+            'compression' => $compression, 'extensions' => $extensions, 'alpn' => $alpn,
+        ];
     }
 
     /**

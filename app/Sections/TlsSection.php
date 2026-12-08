@@ -58,13 +58,55 @@ final class TlsSection implements Section
         $sent = array_slice($params['options']['ssl']['peer_certificate_chain'] ?? [], 1);
         $chain = array_map(fn ($link) => self::chainLink($link, 'server', $domain), $sent);
         $last = $sent ? end($sent) : $cert;
-        if (!self::isSelfSigned($last) && ($root = TrustStore::issuerOf($last))) {
+        $root = self::isSelfSigned($last) ? null : TrustStore::issuerOf($last);
+        if ($root) {
             $chain[] = self::chainLink($root, 'trust store', $domain);
         }
 
         return ['present' => true, 'protocol' => $meta['crypto']['protocol'] ?? null, 'cipher' => $meta['crypto']['cipher_name'] ?? null]
             + self::describe($cert, $domain)
-            + ['chain' => $chain, 'scan' => (new TlsScanner($ip, $domain))->scan()];
+            + ['chain' => $chain, 'chainInfo' => self::chainInfo($cert, $sent, $root !== null), 'scan' => (new TlsScanner($ip, $domain))->scan()];
+    }
+
+    /**
+     * What the server sends and what's wrong with it (as SSL Labs' "Chain issues").
+     *
+     * @param \OpenSSLCertificate $leaf
+     * @param list<\OpenSSLCertificate> $sent CA certificates after the leaf, as sent
+     * @return array{provided:int,bytes:int,issues:list<array{severity:'weak'|'notice',text:string}>}
+     */
+    public static function chainInfo($leaf, array $sent, bool $rootFound): array
+    {
+        $all = array_merge([$leaf], $sent);
+        $bytes = 0;
+        foreach ($all as $cert) {
+            openssl_x509_export($cert, $pem);
+            $bytes += strlen(base64_decode((string) preg_replace('/-----[^-]+-----|\s+/', '', $pem)));
+        }
+
+        $issues = [];
+        $names = fn ($cert) => (openssl_x509_parse($cert) ?: [])['subject']['CN'] ?? 'certificate';
+        foreach ($all as $i => $cert) {
+            $next = $all[$i + 1] ?? null;
+            if ($next !== null && openssl_x509_verify($cert, openssl_pkey_get_public($next)) !== 1) {
+                $issues[] = ['severity' => 'weak', 'text' => sprintf('"%s" is not signed by the next certificate sent ("%s"): wrong order or an unrelated extra certificate', $names($cert), $names($next))];
+            }
+            if ($i > 0 && self::isSelfSigned($cert)) {
+                $issues[] = ['severity' => 'notice', 'text' => sprintf('The root "%s" is sent; browsers already have it, so it only adds bytes', $names($cert))];
+            }
+            if ($i > 0 && ((openssl_x509_parse($cert) ?: [])['validTo_time_t'] ?? PHP_INT_MAX) < time()) {
+                $issues[] = ['severity' => 'weak', 'text' => sprintf('"%s" has expired', $names($cert))];
+            }
+        }
+        // The top certificate must be a root, lead to one, or be a trusted key in its own right.
+        $last = end($all);
+        if (!self::isSelfSigned($last) && !$rootFound && !TrustStore::hasKeyOf($last)) {
+            $issues[] = ['severity' => 'weak', 'text' => $sent === []
+                ? 'No intermediate certificates sent, and the issuer isn\'t a known root: the chain is probably incomplete. Some browsers and most apps will fail to connect.'
+                : sprintf('"%s" doesn\'t lead to a known root: the chain may be incomplete', $names($last))];
+        }
+
+        return ['provided' => count($all), 'bytes' => $bytes, 'issues' => $issues];
     }
 
     /**
@@ -84,6 +126,8 @@ final class TlsSection implements Section
             'signatureAlgorithm' => $parsed['signatureTypeSN'] ?? null,
             'selfSigned' => self::isSelfSigned($cert),
             'source' => $source,
+            // A cross-signed copy of a trusted root: browsers trust its key directly.
+            'trustedKey' => $source === 'server' && !self::isSelfSigned($cert) && TrustStore::hasKeyOf($cert),
             // Everything the site's own certificate shows, for the chain viewer.
             'certificate' => self::describe($cert, $domain),
         ];
@@ -211,8 +255,48 @@ final class TlsSection implements Section
                 : null,
             'basicConstraints' => $info['extensions']['basicConstraints'] ?? null,
             'criticalExtensions' => self::criticalExtensions($der),
+            // CA/Browser Forum policy OIDs say how the CA checked who you are.
+            'validation' => match (true) {
+                str_contains($policies = $info['extensions']['certificatePolicies'] ?? '', '2.23.140.1.1') => 'Extended Validation',
+                str_contains($policies, '2.23.140.1.2.2') => 'Organization Validated',
+                str_contains($policies, '2.23.140.1.2.3') => 'Individual Validated',
+                str_contains($policies, '2.23.140.1.2.1') => 'Domain Validated',
+                default => null,
+            },
+            // Embedded Signed Certificate Timestamps: proof it was logged publicly.
+            'sctCount' => substr_count($info['extensions']['ct_precert_scts'] ?? '', 'Signed Certificate Timestamp'),
+            'mustStaple' => str_contains($info['extensions']['tlsfeature'] ?? '', 'status_request'),
+            'crlUrls' => self::uris($info['extensions']['crlDistributionPoints'] ?? ''),
+            'ocspUrls' => self::uris($info['extensions']['authorityInfoAccess'] ?? '', 'OCSP'),
+            'issuerUrls' => self::uris($info['extensions']['authorityInfoAccess'] ?? '', 'CA Issuers'),
+            // base64(SHA-256(SubjectPublicKeyInfo)): the "pin" used by HPKP, SSL Labs and curl --pinnedpubkey.
+            'spkiSha256' => ($spki = self::publicKeyDer($cert)) !== null ? base64_encode(hash('sha256', $spki, true)) : null,
             'pem' => $pem,
         ];
+    }
+
+    /**
+     * URLs in an extension's text, e.g. "OCSP - URI:http://…" lines.
+     *
+     * @return list<string>
+     */
+    private static function uris(string $text, ?string $label = null): array
+    {
+        $prefix = $label === null ? '' : preg_quote($label, '/') . ' - ';
+        preg_match_all("/{$prefix}URI:(\S+)/", $text, $m);
+        return $m[1];
+    }
+
+    /**
+     * The DER SubjectPublicKeyInfo.
+     *
+     * @param \OpenSSLCertificate $cert
+     */
+    public static function publicKeyDer($cert): ?string
+    {
+        $key = openssl_pkey_get_public($cert);
+        $pem = $key ? (openssl_pkey_get_details($key)['key'] ?? null) : null;
+        return $pem ? base64_decode((string) preg_replace('/-----[^-]+-----|\s+/', '', $pem)) : null;
     }
 
     /** Extension OIDs => the names openssl_x509_parse() uses for them. */

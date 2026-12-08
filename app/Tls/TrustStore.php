@@ -37,6 +37,26 @@ final class TrustStore
     }
 
     /**
+     * Whether the trust store has a root with this certificate's name and key.
+     * Servers often send a cross-signed copy of a trusted root (e.g. GTS Root
+     * R4 signed by GlobalSign); browsers stop there, at the trusted key.
+     *
+     * @param \OpenSSLCertificate $cert
+     */
+    public static function hasKeyOf($cert): bool
+    {
+        $subject = (openssl_x509_parse($cert) ?: [])['subject'] ?? null;
+        $key = openssl_pkey_get_details(openssl_pkey_get_public($cert))['key'] ?? null;
+        foreach (self::roots() as $root) {
+            if (((openssl_x509_parse($root) ?: [])['subject'] ?? null) == $subject
+                && (openssl_pkey_get_details(openssl_pkey_get_public($root))['key'] ?? null) === $key) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * @return list<\OpenSSLCertificate>
      */
     private static function roots(): array

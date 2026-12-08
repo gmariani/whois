@@ -75,6 +75,34 @@ final class TlsCertificateTest extends TestCase
         self::assertNull($info['publicKey']['modulus']);
     }
 
+    public function testChainInfo(): void
+    {
+        $site = self::certificate('example.com', ['example.com']);
+        $unrelated = self::certificate('Some Other CA', ['ca.example']);
+
+        $alone = TlsSection::chainInfo($site, [], false);
+        self::assertSame(1, $alone['provided']);
+        self::assertGreaterThan(300, $alone['bytes']);
+        self::assertSame([], $alone['issues'], 'a self-signed certificate is its own root');
+
+        $issues = array_column(TlsSection::chainInfo($site, [$unrelated], false)['issues'], 'text');
+        self::assertStringContainsString('"example.com" is not signed by the next certificate sent ("Some Other CA")', $issues[0]);
+        self::assertStringContainsString('The root "Some Other CA" is sent', $issues[1]);
+    }
+
+    public function testCertificateExtras(): void
+    {
+        $info = TlsSection::describe(self::certificate('example.com', ['example.com'], "crlDistributionPoints=URI:http://crl.example/ca.crl\nauthorityInfoAccess=OCSP;URI:http://ocsp.example,caIssuers;URI:http://ca.example/ca.crt\ncertificatePolicies=2.23.140.1.2.1\n"), 'example.com');
+
+        self::assertSame('Domain Validated', $info['validation']);
+        self::assertSame(['http://crl.example/ca.crl'], $info['crlUrls']);
+        self::assertSame(['http://ocsp.example'], $info['ocspUrls']);
+        self::assertSame(['http://ca.example/ca.crt'], $info['issuerUrls']);
+        self::assertSame(0, $info['sctCount']);
+        self::assertFalse($info['mustStaple']);
+        self::assertMatchesRegularExpression('/^[A-Za-z0-9+\/]{43}=$/', $info['spkiSha256']);
+    }
+
     public function testWildcardCoversExactlyOneLabel(): void
     {
         $cert = self::certificate('*.example.com', ['*.example.com']);

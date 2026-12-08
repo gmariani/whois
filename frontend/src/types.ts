@@ -288,6 +288,8 @@ export interface ChainCertificate {
     selfSigned?: boolean;
     /** "server": sent in the handshake; "trust store": the root, found locally */
     source?: 'server' | 'trust store';
+    /** A cross-signed copy of a root whose key browsers trust directly */
+    trustedKey?: boolean;
     /** Full details, for viewing the chain certificate like the site's own */
     certificate?: CertificateDetails;
 }
@@ -316,8 +318,35 @@ export interface TlsScan {
     /** Broken suites and suites without forward secrecy that were accepted */
     weakCiphers?: string[];
     cbcCipher?: string | null;
-    /** Lists ("groups", "weak") cut short by timeouts */
+    /** Every accepted suite per protocol, in the order the server picked them */
+    suites?: {
+        protocol: 'TLS 1.3' | 'TLS 1.2';
+        /** true: server orders suites itself; false: follows the client; null: unclear */
+        serverPreference: boolean | null;
+        ciphers: { name: string; group: string | null; dhBits: number | null }[];
+    }[];
+    groupsServerPreference?: boolean | null;
+    /** From the TLS 1.2 ServerHello; null when the server only speaks TLS 1.3 (encrypted there) */
+    features?: {
+        secureRenegotiation: boolean;
+        extendedMasterSecret: boolean;
+        ocspStapling: boolean;
+        sessionTickets: boolean;
+        alpn: string | null;
+    } | null;
+    /** Accepts TLS compression (CRIME) */
+    compression?: boolean | null;
+    /** Refuses fallback connections (TLS_FALLBACK_SCSV); null when no TLS 1.0/1.1 or unknown */
+    fallbackScsv?: boolean | null;
+    /** Lists ("groups", "suites13", "suites12", "weak") cut short by timeouts */
     incomplete?: string[];
+}
+
+export interface ChainInfo {
+    /** Certificates the server sends, including its own */
+    provided: number;
+    bytes: number;
+    issues: { severity: 'weak' | 'notice'; text: string }[];
 }
 
 export interface TlsSection extends CertificateDetails {
@@ -327,6 +356,7 @@ export interface TlsSection extends CertificateDetails {
     cipher?: string | null;
     /** CA certificates above the leaf, root last */
     chain?: ChainCertificate[];
+    chainInfo?: ChainInfo;
     scan?: TlsScan;
 }
 
@@ -363,6 +393,17 @@ export interface CertificateDetails {
     extendedKeyUsage?: string | null;
     subjectKeyId?: string | null;
     authorityKeyId?: string | null;
+    /** "Domain Validated", "Organization Validated", "Extended Validation"… */
+    validation?: string | null;
+    /** Embedded Certificate Transparency receipts */
+    sctCount?: number;
+    mustStaple?: boolean;
+    crlUrls?: string[];
+    ocspUrls?: string[];
+    /** Where to download the issuer's certificate (AIA) */
+    issuerUrls?: string[];
+    /** base64 SHA-256 of the public key (SPKI pin) */
+    spkiSha256?: string | null;
     pem?: string;
 }
 

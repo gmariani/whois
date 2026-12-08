@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Protocols (SSL 3.0 to TLS 1.3), broken cipher suites (RC4, 3DES, DES, export, NULL, anonymous), suites without forward secrecy, and CBC suites.
   - These come from hand-built ClientHellos sent in parallel (`app/Tls/TlsScanner.php`), since PHP's TLS doesn't report the key exchange. Typical sites take about 0.2s; slow servers are capped at 15s and marked incomplete.
 - Certificate details closer to Firefox's viewer: the public key shows its exponent and modulus (RSA) or public value (EC) as one line that expands on click, replacing the PEM blob; the signature algorithm reads "SHA-256 with RSA Encryption (sha256WithRSAEncryption)"; extensions marked critical get a "!" marker, and Basic Constraints is shown.
+- SSL Labs-style details (still well under a second for typical sites):
+  - Every cipher suite the server accepts per protocol (TLS 1.3 and 1.2), with its key exchange (ECDH group or DH size) and whether the server or client order decides; the same for key-exchange groups. TLS 1.3 CCM suites are now recognised.
+  - Protocol details: TLS compression (CRIME), secure renegotiation, extended master secret, ALPN, OCSP stapling, session tickets, and downgrade protection (TLS_FALLBACK_SCSV) when TLS 1.0/1.1 are on.
+  - Certificate: validation level (DV/OV/EV), embedded Certificate Transparency receipts, OCSP Must-Staple, CRL/OCSP/issuer URLs, and the public key pin (SHA-256 of the key, as in SSL Labs' "Pin SHA256").
+  - Chain: certificates and bytes sent, plus issues (wrong order, sent root, expired CA, incomplete chain). Cross-signed roots whose key browsers trust directly (e.g. GTS Root R4) are recognised.
 - Certificate chain viewer: a diagram from the root down to the site's certificate (with key type, expiry and any weak/broken rating); click any certificate in it to see its full details, like Firefox's per-certificate tabs. Extended Key Usages has its own section with Firefox's wording ("Server Authentication").
 
 ## [20261022]

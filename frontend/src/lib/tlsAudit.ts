@@ -148,10 +148,20 @@ export function auditTls(tls: TlsSection, now = new Date()): Finding[] {
         if (sig.severity !== 'good') add('Chain', `CA "${name}" signed with ${ca.signatureAlgorithm}`, sig);
     }
     const top = chain[chain.length - 1];
-    if (top && !top.selfSigned && top.source !== 'trust store') {
+    if (top && !top.selfSigned && top.source !== 'trust store' && !top.trustedKey) {
         add('Chain', 'Root not checked', {
             severity: 'notice',
             note: `The server doesn't send its root and "${top.issuer ?? 'the issuer'}" isn't in the local trust store, so the root's key type is unknown`,
+        });
+    }
+
+    for (const issue of tls.chainInfo?.issues ?? []) {
+        add('Chain', issue.severity === 'weak' ? 'Chain problem' : 'Chain could be tidier', { severity: issue.severity, note: issue.text });
+    }
+    if (tls.sctCount === 0) {
+        add('Certificate', 'No embedded Certificate Transparency', {
+            severity: 'notice',
+            note: 'Chrome and Safari require CT. The server may deliver the proof another way (TLS extension or OCSP), but most certificates embed it',
         });
     }
 
@@ -201,7 +211,9 @@ export function auditTls(tls: TlsSection, now = new Date()): Finding[] {
     }
     const kyber = groups.find((g) => /Kyber/i.test(g));
     if (kyber) add('Key exchange', `Accepts ${kyber}`, groupRating(kyber));
-    const dh = scan.tls12?.dhBits;
+    // The weakest Diffie-Hellman prime among the suites the server accepts.
+    const dhSizes = [scan.tls12?.dhBits, ...(scan.suites ?? []).flatMap((p) => p.ciphers.map((c) => c.dhBits))].filter((b): b is number => !!b);
+    const dh = dhSizes.length ? Math.min(...dhSizes) : null;
     if (dh) {
         const r = dhRating(dh);
         if (r.severity !== 'good') add('Key exchange', `${dh}-bit Diffie-Hellman`, r);
@@ -226,6 +238,15 @@ export function auditTls(tls: TlsSection, now = new Date()): Finding[] {
         if (r.severity === 'broken' || r.severity === 'weak') add('Cipher', `Browsers get ${browserCipher}`, r);
     }
     if (scan.cbcCipher) add('Cipher', 'CBC cipher suites accepted', cipherRating(scan.cbcCipher));
+
+    // --- Protocol features
+    if (scan.compression) add('Protocol', 'TLS compression enabled', { severity: 'broken', note: 'Compression lets an attacker recover secrets such as cookies (CRIME)' });
+    if (scan.features && !scan.features.secureRenegotiation) {
+        add('Protocol', 'No secure renegotiation', { severity: 'weak', note: 'Without RFC 5746, renegotiation can be used to inject data into connections' });
+    }
+    if (scan.fallbackScsv === false) {
+        add('Protocol', 'No downgrade protection', { severity: 'weak', note: 'The server accepts connections flagged as a fallback (TLS_FALLBACK_SCSV), so an attacker can push clients down to TLS 1.0/1.1' });
+    }
 
     if (scan.incomplete?.length) {
         add('Scan', 'Some probes timed out', { severity: 'notice', note: 'The server answered slowly, so the lists of groups or weak ciphers may be incomplete' });
