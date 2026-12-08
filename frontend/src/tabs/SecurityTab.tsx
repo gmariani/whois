@@ -1,10 +1,25 @@
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { Badge } from 'react-bootstrap';
 import { TlsaList } from '../components/Dane';
-import { Await, CodeBlock, Dl, Group, Muted, SectionTitle } from '../components/ui';
+import { Await, CodeBlock, Dl, Expandable, Group, Muted, SectionTitle, Tip } from '../components/ui';
 import { algorithmName, digestName, dnskeyFlags, svcSummary } from '../lib/dnssec';
-import { base64ToHex, colonHex, formatDateTime, timeUntil } from '../lib/format';
-import type { DnsSection, HttpSection, RecordOf, TlsSection } from '../types';
+import { base64ToHex, colonHex, formatDate, formatDateTime, signatureLabel, timeUntil } from '../lib/format';
+import {
+    auditTls,
+    chainCertRating,
+    cipherRating,
+    dhRating,
+    groupRating,
+    keyRating,
+    P256_CA_DISTRUST,
+    preferredGroup,
+    protocolRating,
+    signatureRating,
+    worstRating,
+    type Rating,
+    type Severity,
+} from '../lib/tlsAudit';
+import type { CertificateDetails, DnsSection, PublicKeyInfo, HttpSection, RecordOf, TlsSection } from '../types';
 import type { Sections } from '../useSections';
 
 type Row = [ReactNode, ReactNode];
@@ -37,6 +52,11 @@ export function SecurityTab({ sections, onRetry }: { sections: Sections; onRetry
                         ]}
                     />
                 )}
+            </Await>
+
+            <SectionTitle className="mt-5">SSL/TLS Encryption</SectionTitle>
+            <Await state={sections.tls} label="Testing protocols, ciphers and key exchange" onRetry={() => onRetry('tls')}>
+                {(tls) => <Encryption tls={tls} />}
             </Await>
 
             <SectionTitle className="mt-5">SSL/TLS Certificate</SectionTitle>
@@ -244,7 +264,262 @@ function HttpHeaders({ http }: { http: HttpSection }) {
     );
 }
 
+const SEVERITY: Record<Severity, { bg: string; text?: 'dark'; label: string }> = {
+    broken: { bg: 'danger', label: 'Broken' },
+    weak: { bg: 'warning', text: 'dark', label: 'Weak' },
+    notice: { bg: 'info', text: 'dark', label: 'Note' },
+    good: { bg: 'success', label: 'OK' },
+};
+
+function SeverityBadge({ severity, label }: { severity: Severity; label?: string }) {
+    const s = SEVERITY[severity];
+    return (
+        <Badge bg={s.bg} text={s.text} className="me-2">
+            {label ?? s.label}
+        </Badge>
+    );
+}
+
+/** A value with its rating: a badge and the reason when it isn't simply fine. */
+function Rated({ children, rating }: { children: ReactNode; rating: Rating }) {
+    return (
+        <>
+            {rating.severity !== 'good' && <SeverityBadge severity={rating.severity} />}
+            {children}
+            {rating.note && rating.severity !== 'good' && (
+                <div>
+                    <Muted>{rating.note}</Muted>
+                </div>
+            )}
+        </>
+    );
+}
+
+function Encryption({ tls }: { tls: TlsSection }) {
+    if (!tls.present) {
+        return (
+            <Group>
+                <Dl rows={[['', `Not checked: no SSL/TLS certificate found${tls.error ? ` (${tls.error})` : ''}`]]} />
+            </Group>
+        );
+    }
+    const findings = auditTls(tls);
+    const problems = findings.filter((f) => f.severity === 'broken' || f.severity === 'weak');
+    const scan = tls.scan;
+    const negotiated = scan?.tls13 ?? scan?.tls12 ?? null;
+    const preferred = preferredGroup(tls);
+    const chain = tls.chain ?? [];
+
+    return (
+        <>
+            <Group title="Findings">
+                <Dl
+                    rows={[
+                        [
+                            'Summary',
+                            problems.length === 0 ? (
+                                <Badge bg="success">No weak or broken algorithms found</Badge>
+                            ) : (
+                                (['broken', 'weak'] as const).map((s) => {
+                                    const n = findings.filter((f) => f.severity === s).length;
+                                    return n ? <SeverityBadge key={s} severity={s} label={`${n} ${SEVERITY[s].label.toLowerCase()}`} /> : null;
+                                })
+                            ),
+                        ],
+                        ...findings.map((f): Row => [
+                            f.area,
+                            <>
+                                <SeverityBadge severity={f.severity} />
+                                <strong>{f.title}</strong>
+                                {f.note && (
+                                    <div>
+                                        <Muted>{f.note}</Muted>
+                                    </div>
+                                )}
+                            </>,
+                        ]),
+                    ]}
+                />
+            </Group>
+
+            {negotiated && (
+                <Group title="What Browsers Get">
+                    <Dl
+                        rows={[
+                            ['Protocol', <Rated rating={protocolRating(negotiated.protocol)}>{negotiated.protocol}</Rated>],
+                            ['Cipher Suite', <Rated rating={cipherRating(negotiated.cipher)}>{negotiated.cipher}</Rated>],
+                            [
+                                'Key Exchange',
+                                negotiated.dhBits ? (
+                                    <Rated rating={dhRating(negotiated.dhBits)}>{`${negotiated.dhBits}-bit Diffie-Hellman`}</Rated>
+                                ) : preferred ? (
+                                    <Rated rating={groupRating(preferred)}>{preferred}</Rated>
+                                ) : (
+                                    <Muted>RSA (no forward secrecy)</Muted>
+                                ),
+                            ],
+                        ]}
+                    />
+                </Group>
+            )}
+
+            {scan?.protocols && (
+                <Group title="Protocols">
+                    <Dl
+                        rows={scan.protocols.map((p): Row => {
+                            const rating = protocolRating(p.name);
+                            return [
+                                p.name,
+                                p.supported === null ? (
+                                    <Muted>Couldn't tell (no answer)</Muted>
+                                ) : p.supported ? (
+                                    <Rated rating={rating}>Enabled</Rated>
+                                ) : (
+                                    <Muted>Disabled</Muted>
+                                ),
+                            ];
+                        })}
+                    />
+                </Group>
+            )}
+
+            {scan && !scan.error && (
+                <Group title="Key Exchange Groups">
+                    <Dl
+                        rows={[
+                            [
+                                'TLS 1.3',
+                                scan.groups?.length ? (
+                                    scan.groups.map((g) => (
+                                        <div key={g}>
+                                            <Rated rating={groupRating(g)}>
+                                                {g}
+                                                {g === scan.tls13?.group && <Muted> (preferred)</Muted>}
+                                            </Rated>
+                                        </div>
+                                    ))
+                                ) : (
+                                    <Muted>{scan.protocols?.find((p) => p.name === 'TLS 1.3')?.supported ? 'None found' : 'TLS 1.3 not supported'}</Muted>
+                                ),
+                            ],
+                            ...(scan.tls12
+                                ? [
+                                      [
+                                          'TLS 1.2',
+                                          scan.tls12.dhBits ? (
+                                              <Rated rating={dhRating(scan.tls12.dhBits)}>{`${scan.tls12.dhBits}-bit Diffie-Hellman`}</Rated>
+                                          ) : scan.tls12.group ? (
+                                              <Rated rating={groupRating(scan.tls12.group)}>{scan.tls12.group}</Rated>
+                                          ) : (
+                                              <Muted>RSA key exchange (no forward secrecy)</Muted>
+                                          ),
+                                      ] as Row,
+                                  ]
+                                : []),
+                        ]}
+                    />
+                </Group>
+            )}
+
+            {scan && !scan.error && (
+                <Group title="Weak Cipher Suites">
+                    <Dl
+                        rows={[
+                            [
+                                'Accepted',
+                                scan.weakCiphers?.length ? (
+                                    <>
+                                        {scan.weakCiphers.map((c) => (
+                                            <div key={c}>
+                                                <SeverityBadge severity={cipherRating(c).severity} />
+                                                <code>{c}</code>
+                                            </div>
+                                        ))}
+                                        {/* Each reason once, not under every suite */}
+                                        {[...new Set(scan.weakCiphers.map((c) => cipherRating(c).note))].map((note) => (
+                                            <div key={note}>
+                                                <Muted>{note}</Muted>
+                                            </div>
+                                        ))}
+                                    </>
+                                ) : (
+                                    <Badge bg="success">None</Badge>
+                                ),
+                            ],
+                            [
+                                'CBC Mode',
+                                scan.cbcCipher ? (
+                                    <Rated rating={cipherRating(scan.cbcCipher)}>
+                                        Accepted, e.g. <code>{scan.cbcCipher}</code>
+                                    </Rated>
+                                ) : (
+                                    <Muted>Not accepted</Muted>
+                                ),
+                            ],
+                        ]}
+                    />
+                </Group>
+            )}
+
+            <Group title="Certificate Algorithms">
+                <Dl
+                    rows={[
+                        [
+                            tls.subject?.CN ?? 'Certificate',
+                            <CertAlgorithms
+                                keyType={tls.publicKey?.type}
+                                signature={tls.signatureAlgorithm}
+                                rating={worstRating([keyRating(tls.publicKey, 'server'), signatureRating(tls.signatureAlgorithm)])}
+                            />,
+                        ],
+                        ...chain.map((ca): Row => [
+                            <>
+                                {ca.subject ?? 'CA'}
+                                <div>
+                                    <Muted>{ca.selfSigned || ca.source === 'trust store' ? 'Root' : 'Intermediate'}{ca.source === 'trust store' ? ' (from trust store)' : ''}</Muted>
+                                </div>
+                            </>,
+                            <CertAlgorithms keyType={ca.publicKey?.type} signature={ca.selfSigned ? null : ca.signatureAlgorithm} rating={chainCertRating(ca)} />,
+                        ]),
+                    ]}
+                />
+                <p className="small text-body-secondary">
+                    Chrome, Firefox and Edge stop trusting certificate authorities with P-256 keys on{' '}
+                    {P256_CA_DISTRUST.toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' })}.
+                </p>
+            </Group>
+        </>
+    );
+}
+
+function CertAlgorithms({ keyType, signature, rating }: { keyType?: string; signature?: string | null; rating: Rating }) {
+    return (
+        <Rated rating={rating}>
+            {keyType ?? 'Unknown key'}
+            {signature && <Muted>, signed with {signatureLabel(signature)}</Muted>}
+        </Rated>
+    );
+}
+
+/** Firefox's wording for extended key usages, keyed by OpenSSL's. */
+const EXTENDED_KEY_USAGES: Record<string, string> = {
+    'TLS Web Server Authentication': 'Server Authentication',
+    'TLS Web Client Authentication': 'Client Authentication',
+    'E-mail Protection': 'Email Protection',
+};
+
+interface ChainNode {
+    name: string;
+    role: 'Website' | 'Intermediate' | 'Root';
+    fromTrustStore: boolean;
+    keyType: string | undefined;
+    validTo: string | null | undefined;
+    rating: Rating;
+    details: CertificateDetails | undefined;
+}
+
 function Certificate({ tls }: { tls: TlsSection }) {
+    const [selected, setSelected] = useState(0);
     if (!tls.present) {
         return (
             <Group>
@@ -252,17 +527,37 @@ function Certificate({ tls }: { tls: TlsSection }) {
             </Group>
         );
     }
-    const subject = tls.subject ?? {};
-    const issuer = tls.issuer ?? {};
-    const remaining = timeUntil(tls.validTo);
     const problems = [
         tls.expired && 'Expired',
         tls.selfSigned && 'Self-signed',
         tls.hostnameMatches === false && "Doesn't cover this hostname",
     ].filter(Boolean) as string[];
 
-    const named = (dn: Record<string, string>, keys: [string, string][]): Row[] =>
-        keys.filter(([key]) => dn[key]).map(([key, label]) => [label, dn[key]]);
+    // Firefox's tab order: the site's certificate, then each issuer up to the root.
+    const nodes: ChainNode[] = [
+        {
+            name: tls.subject?.CN ?? 'Website certificate',
+            role: 'Website',
+            fromTrustStore: false,
+            keyType: keyLabel(tls.publicKey),
+            validTo: tls.validTo,
+            rating: worstRating([keyRating(tls.publicKey, 'server'), signatureRating(tls.signatureAlgorithm)]),
+            details: tls,
+        },
+        ...(tls.chain ?? []).map(
+            (ca): ChainNode => ({
+                name: ca.subject ?? 'Unnamed CA',
+                role: ca.selfSigned || ca.source === 'trust store' ? 'Root' : 'Intermediate',
+                fromTrustStore: ca.source === 'trust store',
+                keyType: keyLabel(ca.publicKey),
+                validTo: ca.validTo,
+                rating: chainCertRating(ca),
+                details: ca.certificate,
+            }),
+        ),
+    ];
+    const index = Math.min(selected, nodes.length - 1);
+    const current = nodes[index];
 
     return (
         <>
@@ -285,6 +580,90 @@ function Certificate({ tls }: { tls: TlsSection }) {
                     ]}
                 />
             </Group>
+            {nodes.length > 1 && (
+                <Group title="Certificate Chain">
+                    <ChainDiagram nodes={nodes} selected={index} onSelect={setSelected} />
+                </Group>
+            )}
+            {current.details ? (
+                <CertificateView key={index} cert={current.details} fromTrustStore={current.fromTrustStore} />
+            ) : (
+                <Group>
+                    <Dl rows={[['', <Muted>Details for this certificate aren't available</Muted>]]} />
+                </Group>
+            )}
+        </>
+    );
+}
+
+/** "RSA 2048-bit", "Elliptic Curve (P-256)": the curve already says the size. */
+function keyLabel(key: PublicKeyInfo | undefined): string | undefined {
+    if (!key) return undefined;
+    return key.algorithm === 'RSA' && key.bits ? `RSA ${key.bits}-bit` : key.type;
+}
+
+/** Root at the top, each certificate indented under the one that issued it. Click to view. */
+function ChainDiagram({ nodes, selected, onSelect }: { nodes: ChainNode[]; selected: number; onSelect: (i: number) => void }) {
+    const icon = { Root: 'bi-shield-lock', Intermediate: 'bi-patch-check', Website: 'bi-globe2' };
+    return (
+        <div className="col-sm-9">
+            <ol className="cert-chain">
+                {[...nodes].reverse().map((node, depth) => {
+                    const i = nodes.length - 1 - depth;
+                    return (
+                        <li key={i} style={{ paddingLeft: `${depth * 1.75}rem` }}>
+                            {depth > 0 && <i className="bi bi-arrow-return-right cert-chain-arrow" aria-hidden="true" />}
+                            <button type="button" className={`cert-chain-node ${i === selected ? 'active' : ''}`} aria-pressed={i === selected} onClick={() => onSelect(i)}>
+                                <span className="d-flex align-items-center gap-2 flex-wrap">
+                                    <i className={`bi ${icon[node.role]}`} aria-hidden="true" />
+                                    <strong>{node.name}</strong>
+                                    <Muted>
+                                        {node.role === 'Website' ? 'Website certificate' : node.role}
+                                        {node.fromTrustStore ? ' (from trust store)' : ''}
+                                    </Muted>
+                                    {node.rating.severity !== 'good' && <SeverityBadge severity={node.rating.severity} />}
+                                </span>
+                                <span className="d-block small text-body-secondary">
+                                    {node.keyType ?? 'Unknown key'}
+                                    {node.validTo && ` · expires ${formatDate(node.validTo)}`}
+                                </span>
+                            </button>
+                        </li>
+                    );
+                })}
+            </ol>
+            <p className="small text-body-secondary mb-0">Select a certificate to see its details below.</p>
+        </div>
+    );
+}
+
+/** One certificate, laid out like Firefox's certificate viewer. */
+function CertificateView({ cert, fromTrustStore }: { cert: CertificateDetails; fromTrustStore: boolean }) {
+    const subject = cert.subject ?? {};
+    const issuer = cert.issuer ?? {};
+    const remaining = timeUntil(cert.validTo);
+    const isCa = /CA:TRUE/i.test(cert.basicConstraints ?? '');
+    const pathLength = /pathlen:(\d+)/i.exec(cert.basicConstraints ?? '')?.[1];
+    const extendedUsages = (cert.extendedKeyUsage ?? '').split(',').map((u) => u.trim()).filter(Boolean);
+
+    // Firefox's "!" marker: shown next to extensions the certificate marks critical.
+    const critical = (extension: string) =>
+        cert.criticalExtensions?.includes(extension) ? (
+            <Tip label="This extension has been marked as critical, meaning that clients must reject the certificate if they do not understand it.">
+                <i className="bi bi-exclamation-circle-fill critical-flag ms-2" aria-label="Critical extension" />
+            </Tip>
+        ) : null;
+
+    const named = (dn: Record<string, string>, keys: [string, string][]): Row[] =>
+        keys.filter(([key]) => dn[key]).map(([key, label]) => [label, dn[key]]);
+
+    return (
+        <>
+            {fromTrustStore && (
+                <Group>
+                    <Dl rows={[['', <Muted>The server doesn't send this root; this is the copy from the local trust store that its chain leads to.</Muted>]]} />
+                </Group>
+            )}
             <Group title="Subject Name">
                 <Dl
                     rows={named(subject, [
@@ -292,6 +671,7 @@ function Certificate({ tls }: { tls: TlsSection }) {
                         ['ST', 'State/Province'],
                         ['L', 'Locality'],
                         ['O', 'Organization'],
+                        ['OU', 'Organizational Unit'],
                         ['CN', 'Common Name'],
                     ])}
                 />
@@ -309,65 +689,84 @@ function Certificate({ tls }: { tls: TlsSection }) {
             <Group title="Validity">
                 <Dl
                     rows={[
-                        ['Valid From', formatDateTime(tls.validFrom)],
-                        ['Valid Until', formatDateTime(tls.validTo)],
+                        ['Valid From', formatDateTime(cert.validFrom)],
+                        ['Valid Until', formatDateTime(cert.validTo)],
                         [remaining?.past ? 'Expired' : 'Expires in', remaining ? `${remaining.label}${remaining.past ? ' ago' : ''}` : 'Unknown'],
                     ]}
                 />
             </Group>
-            <Group title="Subject Alt Names">
-                <Dl rows={(tls.altNames ?? []).map((name): Row => ['DNS Name', name])} />
-            </Group>
-            {tls.chain && tls.chain.length > 0 && (
-                <Group title="Chain">
-                    <Dl rows={tls.chain.map((c, i): Row => [`Intermediate ${i + 1}`, `${c.subject ?? '?'} (issued by ${c.issuer ?? '?'})`])} />
+            {cert.altNames && cert.altNames.length > 0 && (
+                <Group title={<>Subject Alt Names{critical('subjectAltName')}</>}>
+                    <Dl rows={cert.altNames.map((name): Row => ['DNS Name', name])} />
                 </Group>
             )}
             <Group title="Public Key Info">
                 <Dl
                     rows={[
-                        ['Algorithm', tls.publicKey?.type],
-                        ['Key Size', tls.publicKey?.bits ? `${tls.publicKey.bits} Bits` : <Muted>Unknown</Muted>],
-                        ['Raw Public Value', tls.publicKey?.pem ? <CodeBlock>{tls.publicKey.pem}</CodeBlock> : <Muted>—</Muted>],
+                        ['Algorithm', cert.publicKey?.type],
+                        ['Key Size', cert.publicKey?.bits ? `${cert.publicKey.bits} Bits` : <Muted>Unknown</Muted>],
+                        ...(cert.publicKey?.exponent ? [['Exponent', cert.publicKey.exponent] as Row] : []),
+                        ...(cert.publicKey?.modulus ? [['Modulus', <Expandable>{colonHex(cert.publicKey.modulus)}</Expandable>] as Row] : []),
+                        ...(cert.publicKey?.publicValue ? [['Public Value', <Expandable>{colonHex(cert.publicKey.publicValue)}</Expandable>] as Row] : []),
                     ]}
                 />
             </Group>
             <Group title="Miscellaneous">
                 <Dl
                     rows={[
-                        ['Serial Number', <code>{colonHex(tls.serial ?? '')}</code>],
-                        ['Signature Algorithm', tls.signatureAlgorithm],
-                        ['Version', tls.version],
+                        ['Serial Number', <code>{colonHex(cert.serial ?? '')}</code>],
+                        [
+                            'Signature Algorithm',
+                            cert.signatureAlgorithmName || cert.signatureAlgorithm ? (
+                                <>
+                                    {signatureLabel(cert.signatureAlgorithmName ?? cert.signatureAlgorithm ?? '')}{' '}
+                                    <Muted>({cert.signatureAlgorithmName ?? cert.signatureAlgorithm})</Muted>
+                                </>
+                            ) : (
+                                <Muted>Unknown</Muted>
+                            ),
+                        ],
+                        ['Version', cert.version],
                     ]}
                 />
             </Group>
             <Group title="Fingerprints">
                 <Dl
                     rows={[
-                        ['SHA-256', <code className="text-break">{colonHex(tls.fingerprints?.sha256 ?? '')}</code>],
-                        ['SHA-1', <code className="text-break">{colonHex(tls.fingerprints?.sha1 ?? '')}</code>],
-                        ['MD5', <code className="text-break">{colonHex(tls.fingerprints?.md5 ?? '')}</code>],
+                        ['SHA-256', <code className="text-break">{colonHex(cert.fingerprints?.sha256 ?? '')}</code>],
+                        ['SHA-1', <code className="text-break">{colonHex(cert.fingerprints?.sha1 ?? '')}</code>],
+                        ['MD5', <code className="text-break">{colonHex(cert.fingerprints?.md5 ?? '')}</code>],
                     ]}
                 />
             </Group>
-            <Group title="Key Usages">
-                <Dl
-                    rows={[
-                        ['Purposes', tls.keyUsage ?? <Muted>—</Muted>],
-                        ['Extended', tls.extendedKeyUsage ?? <Muted>—</Muted>],
-                    ]}
-                />
+            <Group title={<>Key Usages{critical('keyUsage')}</>}>
+                <Dl rows={[['Purposes', cert.keyUsage ?? <Muted>—</Muted>]]} />
             </Group>
+            {extendedUsages.length > 0 && (
+                <Group title={<>Extended Key Usages{critical('extendedKeyUsage')}</>}>
+                    <Dl rows={[['Purposes', extendedUsages.map((u) => EXTENDED_KEY_USAGES[u] ?? u).join(', ')]]} />
+                </Group>
+            )}
+            {cert.basicConstraints && (
+                <Group title={<>Basic Constraints{critical('basicConstraints')}</>}>
+                    <Dl
+                        rows={[
+                            ['Certificate Authority', isCa ? 'Yes' : 'No'],
+                            ...(pathLength !== undefined ? [['Max Path Length', pathLength] as Row] : []),
+                        ]}
+                    />
+                </Group>
+            )}
             <Group title="Key IDs">
                 <Dl
                     rows={[
-                        ['Subject Key ID', <code>{tls.subjectKeyId ?? '—'}</code>],
-                        ['Authority Key ID', <code>{tls.authorityKeyId ?? '—'}</code>],
+                        ['Subject Key ID', <code>{cert.subjectKeyId ?? '—'}</code>],
+                        ['Authority Key ID', <code>{cert.authorityKeyId ?? '—'}</code>],
                     ]}
                 />
             </Group>
             <Group title="Certificate">
-                <Dl rows={[['Raw Certificate', <CodeBlock copy>{tls.pem ?? ''}</CodeBlock>]]} />
+                <Dl rows={[['Raw Certificate', <CodeBlock copy>{cert.pem ?? ''}</CodeBlock>]]} />
             </Group>
         </>
     );

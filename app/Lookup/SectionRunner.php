@@ -24,7 +24,7 @@ final class SectionRunner
         'locations' => [Sections\LocationsSection::class, 600],
     ];
 
-    private const CACHE_VERSION = 'v3'; // bump when a section's output shape changes
+    private const CACHE_VERSION = 'v6'; // bump when a section's output shape changes
 
     public static function exists(string $name): bool
     {

@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [20261208]
+### Added
+- Security tab: new "SSL/TLS Encryption" section that rates every algorithm in the site's TLS setup and lists weak or broken ones, with the P-256 situation in mind (Chrome, Firefox and Edge distrust CA keys on ECDSA P-256 from 15 March 2027). It covers:
+  - Certificate chain: key algorithm, curve, size and signature for the certificate, each intermediate and the root (looked up in the local trust store when the server doesn't send it). P-256 CA keys are flagged, as broken when the certificate expires after the distrust date.
+  - Key exchange: the TLS 1.3 groups the server accepts and prefers, including post-quantum hybrid ML-KEM (X25519MLKEM768 and others), plus the TLS 1.2 curve or Diffie-Hellman size.
+  - Protocols (SSL 3.0 to TLS 1.3), broken cipher suites (RC4, 3DES, DES, export, NULL, anonymous), suites without forward secrecy, and CBC suites.
+  - These come from hand-built ClientHellos sent in parallel (`app/Tls/TlsScanner.php`), since PHP's TLS doesn't report the key exchange. Typical sites take about 0.2s; slow servers are capped at 15s and marked incomplete.
+- Certificate details closer to Firefox's viewer: the public key shows its exponent and modulus (RSA) or public value (EC) as one line that expands on click, replacing the PEM blob; the signature algorithm reads "SHA-256 with RSA Encryption (sha256WithRSAEncryption)"; extensions marked critical get a "!" marker, and Basic Constraints is shown.
+- Certificate chain viewer: a diagram from the root down to the site's certificate (with key type, expiry and any weak/broken rating); click any certificate in it to see its full details, like Firefox's per-certificate tabs. Extended Key Usages has its own section with Firefox's wording ("Server Authentication").
+
 ## [20261022]
 ### Fixed
 - Domains whose name servers don't serve the zone (no SOA, a "lame delegation") were reported as "not delegated". The parent zone's delegation is now checked, the records the servers still return are shown, and the DNS tab explains the problem.

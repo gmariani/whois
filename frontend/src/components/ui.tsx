@@ -146,6 +146,34 @@ export function CodeBlock({ children, copy }: { children: string; copy?: boolean
     );
 }
 
+/**
+ * A long value (modulus, key bytes) on one line, cut off with an ellipsis;
+ * click to show all of it, click again to fold it back.
+ */
+export function Expandable({ children }: { children: string }) {
+    const [open, setOpen] = useState(false);
+    return (
+        <button
+            type="button"
+            className={`expandable-value ${open ? 'open' : ''}`}
+            aria-expanded={open}
+            title={open ? 'Click to collapse' : 'Click to show the full value'}
+            onClick={() => setOpen(!open)}
+        >
+            {/* When expanded, wrap only between bytes (after a colon), never inside one */}
+            <code>
+                {children.split(':').map((part, i) => (
+                    <span key={i}>
+                        {i > 0 && ':'}
+                        {i > 0 && <wbr />}
+                        {part}
+                    </span>
+                ))}
+            </code>
+        </button>
+    );
+}
+
 export function Muted({ children }: { children: ReactNode }) {
     return <span className="text-body-secondary">{children}</span>;
 }

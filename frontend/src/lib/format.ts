@@ -50,6 +50,23 @@ export function colonHex(hex: string): string {
     return (hex.toUpperCase().replace(/[^0-9A-F]/g, '').match(/.{1,2}/g) ?? []).join(':');
 }
 
+/**
+ * A signature algorithm as Firefox words it, from OpenSSL's short or long
+ * name: sha256WithRSAEncryption / RSA-SHA256 => "SHA-256 with RSA Encryption".
+ */
+export function signatureLabel(name: string): string {
+    const sha = (digits: string) => (digits === '1' ? 'SHA-1' : `SHA-${digits}`);
+    let m;
+    if ((m = /^(?:sha(\d+)WithRSAEncryption|RSA-SHA(\d+))$/i.exec(name))) return `${sha(m[1] ?? m[2])} with RSA Encryption`;
+    if ((m = /^(?:md5WithRSAEncryption|RSA-MD5)$/i.exec(name))) return 'MD5 with RSA Encryption';
+    if ((m = /^ecdsa-with-SHA(\d+)$/i.exec(name))) return `ECDSA with ${sha(m[1])}`;
+    if (/^(rsassaPss|RSASSA-PSS)$/i.test(name)) return 'RSA-PSS';
+    if (/^ed25519$/i.test(name)) return 'Ed25519';
+    if (/^ed448$/i.test(name)) return 'Ed448';
+    if ((m = /^dsa_with_SHA(\d+)$/i.exec(name))) return `DSA with ${sha(m[1])}`;
+    return name;
+}
+
 export function base64ToHex(base64: string): string {
     try {
         return Array.from(atob(base64), (c) => c.charCodeAt(0).toString(16).padStart(2, '0')).join('');

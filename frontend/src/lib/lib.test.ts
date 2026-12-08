@@ -1,6 +1,21 @@
 import { describe, expect, it } from 'vitest';
 import type { DnsSection, SubdomainsSection } from '../types';
-import { base64ToHex, colonHex, eppCode, locationLabel, secondsToTime } from './format';
+import { base64ToHex, colonHex, eppCode, locationLabel, secondsToTime, signatureLabel } from './format';
+
+describe('signatureLabel', () => {
+    it.each([
+        ['sha256WithRSAEncryption', 'SHA-256 with RSA Encryption'],
+        ['RSA-SHA256', 'SHA-256 with RSA Encryption'],
+        ['sha1WithRSAEncryption', 'SHA-1 with RSA Encryption'],
+        ['ecdsa-with-SHA384', 'ECDSA with SHA-384'],
+        ['md5WithRSAEncryption', 'MD5 with RSA Encryption'],
+        ['rsassaPss', 'RSA-PSS'],
+        ['ED25519', 'Ed25519'],
+        ['someFutureAlgorithm', 'someFutureAlgorithm'],
+    ])('%s => %s', (name, label) => {
+        expect(signatureLabel(name)).toBe(label);
+    });
+});
 import { mergeRecords } from './records';
 import { buildZoneFile } from './zoneFile';
 

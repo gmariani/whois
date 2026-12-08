@@ -270,11 +270,68 @@ export interface HttpSection {
     headers?: { name: string; value: string }[];
 }
 
-export interface TlsSection {
+export interface PublicKeyInfo {
+    /** Display label, e.g. "Elliptic Curve (P-256)" */
+    type: string;
+    algorithm: 'RSA' | 'EC' | 'DSA' | 'DH' | 'Ed25519' | 'Ed448' | 'Unknown';
+    /** "P-256", "P-384", … for EC keys */
+    curve: string | null;
+    bits: number | null;
+}
+
+export interface ChainCertificate {
+    subject: string | null;
+    issuer: string | null;
+    validTo: string | null;
+    publicKey?: PublicKeyInfo;
+    signatureAlgorithm?: string | null;
+    selfSigned?: boolean;
+    /** "server": sent in the handshake; "trust store": the root, found locally */
+    source?: 'server' | 'trust store';
+    /** Full details, for viewing the chain certificate like the site's own */
+    certificate?: CertificateDetails;
+}
+
+export interface TlsNegotiated {
+    protocol: string;
+    /** IANA name, e.g. TLS_AES_128_GCM_SHA256 */
+    cipher: string;
+    /** Key-exchange group, e.g. X25519MLKEM768, P-256 */
+    group: string | null;
+    /** Finite-field DHE prime size (TLS 1.2 DHE suites) */
+    dhBits: number | null;
+}
+
+/** What the server accepted when probed with crafted ClientHellos. */
+export interface TlsScan {
+    error?: string;
+    /** null: couldn't tell (timed out) */
+    protocols?: { name: 'TLS 1.3' | 'TLS 1.2' | 'TLS 1.1' | 'TLS 1.0' | 'SSL 3.0'; supported: boolean | null }[];
+    /** Offered Chrome's TLS 1.3 groups */
+    tls13?: TlsNegotiated | null;
+    /** Offered TLS 1.2 suites, best first */
+    tls12?: TlsNegotiated | null;
+    /** TLS 1.3 groups accepted, in the order the server picked them */
+    groups?: string[];
+    /** Broken suites and suites without forward secrecy that were accepted */
+    weakCiphers?: string[];
+    cbcCipher?: string | null;
+    /** Lists ("groups", "weak") cut short by timeouts */
+    incomplete?: string[];
+}
+
+export interface TlsSection extends CertificateDetails {
     present: boolean;
     error?: string;
     protocol?: string | null;
     cipher?: string | null;
+    /** CA certificates above the leaf, root last */
+    chain?: ChainCertificate[];
+    scan?: TlsScan;
+}
+
+/** Everything shown for one certificate (TlsSection::describe() in PHP). */
+export interface CertificateDetails {
     subject?: Record<string, string>;
     issuer?: Record<string, string>;
     validFrom?: string;
@@ -283,7 +340,21 @@ export interface TlsSection {
     selfSigned?: boolean;
     hostnameMatches?: boolean;
     altNames?: string[];
-    publicKey?: { type: string; bits: number | null; pem: string | null };
+    publicKey?: PublicKeyInfo & {
+        /** RSA public exponent, usually 65537 */
+        exponent?: number | null;
+        /** RSA modulus, hex */
+        modulus?: string | null;
+        /** EC point (04 || x || y) or EdDSA key, hex */
+        publicValue?: string | null;
+        pem: string | null;
+    };
+    /** Official long name, e.g. sha256WithRSAEncryption */
+    signatureAlgorithmName?: string | null;
+    /** Extensions clients must understand or reject the certificate, e.g. ["keyUsage", "basicConstraints"] */
+    criticalExtensions?: string[];
+    /** e.g. "CA:FALSE" */
+    basicConstraints?: string | null;
     serial?: string;
     signatureAlgorithm?: string | null;
     version?: number;
@@ -293,7 +364,6 @@ export interface TlsSection {
     subjectKeyId?: string | null;
     authorityKeyId?: string | null;
     pem?: string;
-    chain?: { subject: string | null; issuer: string | null; validTo: string | null }[];
 }
 
 // ----------------------------------------------------------- Sections
